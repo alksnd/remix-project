@@ -71,7 +71,7 @@ import { HardhatHandleDesktop } from './app/plugins/electron/hardhatPlugin'
 import { circomPlugin } from './app/plugins/electron/circomElectronPlugin'
 import { GitHubAuthHandler } from './app/plugins/electron/gitHubAuthHandler'
 import { GitPlugin } from './app/plugins/git'
-import { Matomo } from './app/plugins/matomo'
+import type { Matomo } from './app/plugins/matomo'
 import { DesktopClient } from './app/plugins/desktop-client'
 import { DesktopHost } from './app/plugins/electron/desktopHostPlugin'
 import { WalletConnect } from './app/plugins/walletconnect'
@@ -160,7 +160,9 @@ class AppComponent {
   settings: SettingsTab
   params: any
   desktopClientMode: boolean
-  constructor() {
+  matomo: Matomo
+  constructor(matomo: Matomo) {
+    this.matomo = matomo
     const PlatFormAPi = new platformApi()
     Registry.getInstance().put({
       api: PlatFormAPi,
@@ -307,9 +309,6 @@ class AppComponent {
     //---- git
     const git = new GitPlugin()
 
-    //---- matomo
-    const matomo = new Matomo()
-
     //---------------- Solidity UML Generator -------------------------
     const solidityumlgen = new SolidityUmlGen(appManager)
 
@@ -454,7 +453,7 @@ class AppComponent {
       templates,
       git,
       pluginStateLogger,
-      matomo,
+      this.matomo,
       templateSelection,
       scriptRunnerUI,
       remixAI,
