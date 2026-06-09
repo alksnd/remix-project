@@ -22,7 +22,7 @@ import { PluginViewWrapper } from '@remix-ui/helper'
 // removed when Plan Manager became the sole billing surface.
 import { initPaddle, getPaddle, openCheckoutWithTransaction, onPaddleEvent, offPaddleEvent } from './paddle-singleton'
 import type { Paddle, PaddleEventData } from '@paddle/paddle-js'
-import type { CreditsUsageQuery, UsageReport } from '@remix-api'
+import type { CreditsUsageQuery, FeatureGroup, UsageReport } from '@remix-api'
 import * as packageJson from '../../../../../package.json'
 
 import {
@@ -149,7 +149,10 @@ export class PlanManagerPlugin extends ViewPlugin {
         token: s.token ?? null,
         userId: s.user?.id ?? null
       })
-      if (s.isAuthenticated) void this.loadAccountData()
+      if (s.isAuthenticated) {
+        void this.initPaddleSingleton()
+        void this.loadAccountData()
+      }
     }
     try {
       this.on('auth', 'authStateChanged', onAuthChange as any)
@@ -253,7 +256,8 @@ export class PlanManagerPlugin extends ViewPlugin {
       this.store.send({
         type: 'CHECKOUT_ERROR',
         message: result.errorMessage,
-        transactionId: result.transactionId
+        transactionId: result.transactionId,
+        meta: result.meta
       })
       break
     }
@@ -391,9 +395,9 @@ export class PlanManagerPlugin extends ViewPlugin {
         return
       }
 
-      // 1. Preview proration. Best-effort — if it fails (e.g. provider quirk)
-      //    we still let the user attempt the PATCH; the backend will reject
-      //    if it really can't apply.
+      // 1. Preview proration. This is authoritative: the backend can refuse
+      //    a plan change before we ever show a confirm dialog (for example,
+      //    downgrades that must wait until the current period ends).
       let confirmMessage = `Switch your subscription to ${itemLabel}?`
       let chargeCentsNum: number | null = null
       let creditCentsNum: number | null = null
@@ -402,6 +406,11 @@ export class PlanManagerPlugin extends ViewPlugin {
         const previewReq: any = { planSlug: planId, prorationBillingMode: PRORATION }
         if (externalPriceId) previewReq.priceId = externalPriceId
         const preview = await billingApi.previewSubscriptionChange(previewReq)
+        if (!preview?.ok) {
+          const failure = this.formatApiFailure(preview, `Could not preview the switch to ${itemLabel}.`, 'plan-change-preview')
+          this.store.send({ type: 'CHECKOUT_ERROR', message: failure.message, meta: failure.meta })
+          return
+        }
         if (preview?.ok && preview.data?.preview) {
           const totals = (preview.data.preview as any)?.update_summary || (preview.data.preview as any)?.totals || {}
           const charge = totals?.result?.amount ?? totals?.charge?.amount ?? totals?.total ?? null
@@ -416,7 +425,14 @@ export class PlanManagerPlugin extends ViewPlugin {
             confirmMessage = `Switch to ${itemLabel}? You'll receive a ${formatMoney(credit, currency)} credit on your next invoice.`
           }
         }
-      } catch { /* fall through to plain confirm */ }
+      } catch (err: any) {
+        this.store.send({
+          type: 'CHECKOUT_ERROR',
+          message: err?.message || `Could not preview the switch to ${itemLabel}.`,
+          meta: { flow: 'plan-change-preview' }
+        })
+        return
+      }
 
       const choice = await this.requestConfirm({
         title: `Switch to ${itemLabel}`,
@@ -433,8 +449,8 @@ export class PlanManagerPlugin extends ViewPlugin {
           currency: switchCurrency
         }),
         actions: [
-          { value: 'cancel', label: 'Keep current plan', variant: 'ghost' },
-          { value: 'confirm', label: `Switch to ${itemLabel}`, variant: 'primary', icon: 'fas fa-arrow-right' }
+          { value: 'confirm', label: `Switch to ${itemLabel}`, variant: 'primary', icon: 'fas fa-arrow-right' },
+          { value: 'cancel', label: 'Keep current plan', variant: 'ghost' }
         ]
       })
       if (choice !== 'confirm') {
@@ -447,7 +463,8 @@ export class PlanManagerPlugin extends ViewPlugin {
       if (externalPriceId) changeReq.priceId = externalPriceId
       const resp = await billingApi.changeSubscription(changeReq)
       if (!resp?.ok) {
-        this.store.send({ type: 'CHECKOUT_ERROR', message: resp?.error || 'Could not change plan.' })
+        const failure = this.formatApiFailure(resp, 'Could not change plan.', 'plan-change-commit')
+        this.store.send({ type: 'CHECKOUT_ERROR', message: failure.message, meta: failure.meta })
         return
       }
 
@@ -493,17 +510,15 @@ export class PlanManagerPlugin extends ViewPlugin {
           { label: 'After cancellation', value: 'Free plan', tone: 'muted' as const }
         ],
         actions: [
-          { value: 'keep', label: 'Keep subscription', variant: 'ghost' },
+          { value: 'next_billing_period', label: periodEndLabel, variant: 'primary', icon: 'fas fa-calendar-check' },
           { value: 'immediately', label: 'Cancel immediately', variant: 'danger', icon: 'fas fa-bolt' },
-          { value: 'next_billing_period', label: periodEndLabel, variant: 'primary', icon: 'fas fa-calendar-check' }
+          { value: 'keep', label: 'Keep subscription', variant: 'ghost' }
         ]
       })
       if (choice !== 'immediately' && choice !== 'next_billing_period') return
       chosen = choice
     }
 
-    // Route through the same checkout-result UI as purchases so the user
-    // gets explicit confirmation, error states, and the data refresh that
     // flips the plan card to "Free" in real time.
     const planName = planState.planName
     this.store.send({ type: 'CHECKOUT_INTENT', intent: 'cancel', itemLabel: planName, productId: planState.planId ?? planName })
@@ -571,6 +586,23 @@ export class PlanManagerPlugin extends ViewPlugin {
       this.pendingConfirmResolver = resolve
       this.store.send({ type: 'CONFIRM_REQUEST', dialog })
     })
+  }
+
+  private formatApiFailure(resp: any, fallback: string, flow?: string): { message: string; meta: Record<string, string> } {
+    const data = resp?.data ?? {}
+    const bodyMessage = typeof data?.message === 'string' && data.message.trim() ? data.message.trim() : ''
+    const responseError = typeof resp?.error === 'string' && resp.error.trim() ? resp.error.trim() : ''
+    const errorCode = typeof data?.error === 'string' && data.error.trim()
+      ? data.error.trim()
+      : responseError
+    const message = bodyMessage || responseError || fallback
+    const meta: Record<string, string> = {}
+    if (flow) meta.flow = flow
+    if (errorCode) meta.errorCode = errorCode
+    if (typeof data?.hint === 'string' && data.hint.trim()) meta.hint = data.hint.trim()
+    if (Number.isFinite(Number(data?.currentPriceCents))) meta.currentPrice = formatMoney(Number(data.currentPriceCents), 'USD')
+    if (Number.isFinite(Number(data?.targetPriceCents))) meta.targetPrice = formatMoney(Number(data.targetPriceCents), 'USD')
+    return { message, meta }
   }
 
   /**
@@ -669,6 +701,9 @@ export class PlanManagerPlugin extends ViewPlugin {
         // Trigger a fast data refresh so the UI reflects the new plan.
         setTimeout(() => { void this.loadAccountData() }, 250)
         return
+      }
+      if (!this.paddle && !getPaddle()) {
+        await this.initPaddleSingleton()
       }
       const paddleInstance = this.paddle ?? getPaddle()
       if (paddleInstance && transactionId) {
@@ -1054,7 +1089,11 @@ const PlanManagerStub: React.FC<{ plugin: PlanManagerPlugin }> = ({ plugin }) =>
     </div>
     <h5>Plan & Credits</h5>
     <p>Compare plans, top up credits, and track your AI usage in one place.</p>
-    <button className="plan-manager-stub-btn" onClick={() => plugin.open()}>
+    <button
+      data-id="planManagerStubOpenButton"
+      className="plan-manager-stub-btn"
+      onClick={() => plugin.open()}
+    >
       Manage Plan & Credits
     </button>
   </div>
@@ -1069,7 +1108,7 @@ const PlanManagerOverlay: React.FC<{
   snap: PlanManagerSnapshot
 }> = ({ plugin, snap }) => {
   // null = no expanded section (Plans / Top up / Usage all collapsed). The
-  // panel landing view is intentionally quiet: hero + a summary of free
+  // panel landing view is intentionally quiet: hero + a summary of included
   // quotas + (when relevant) an upgrade promo. Tabs only expand on demand
   // OR when another plugin opens us with a routing intent (see effect below).
   const [activeSection, setActiveSection] = React.useState<'plans' | 'topup' | 'usage' | null>(null)
@@ -1150,7 +1189,12 @@ const PlanManagerOverlay: React.FC<{
 
           <DevSwitchers plugin={plugin} snap={snap} debug={plugin.debugUI} />
 
-          <button className="pm-close" onClick={() => plugin.close()} aria-label="Close">
+          <button
+            data-id="planManagerCloseButton"
+            className="pm-close"
+            onClick={() => plugin.close()}
+            aria-label="Close"
+          >
             <i className="fas fa-times"></i>
           </button>
         </header>
@@ -1183,7 +1227,7 @@ const PlanManagerOverlay: React.FC<{
         )}
         {/*
           Email verification gate. The backend now blocks AI access until the
-          user has a confirmed email on file (so we don't burn free credits on
+          user has a confirmed email on file (so we don't burn included credits on
           burner addresses, and so SIWE-only accounts can recover their plan).
           When `email_verified` is false (or `has_email` is false for SIWE
           users) we hide the catalog/hero/alerts and show a focused verify
@@ -1267,7 +1311,6 @@ const PlanManagerOverlay: React.FC<{
             <QuotasPanel
               quotas={quotas}
               aiModels={snap.permissions?.ai_models}
-              planLabel={planCtx.planName}
               paidCredits={snap.credits?.paid_credits ?? 0}
               canUpgrade={canUpgrade && ui.showPlans}
               onUpgrade={() => setActiveSection('plans')}
@@ -1284,6 +1327,7 @@ const PlanManagerOverlay: React.FC<{
               ] as const).filter(s => s.visible).map(s => (
                 <button
                   key={s.id}
+                  data-id={`planManagerNav-${s.id}`}
                   className={`pm-nav__item ${activeSection === s.id ? 'is-active' : ''}`}
                   // Click on the active tab collapses it — we want a calm
                   // landing view, so re-clicking the same tab returns to it.
@@ -1301,7 +1345,7 @@ const PlanManagerOverlay: React.FC<{
               <PlansSection
                 plans={visiblePlans}
                 currentPlanId={planCtx.planId}
-                userFeatureGroupNames={snap.permissions?.feature_groups?.map(g => g.name) ?? []}
+                userFeatureGroups={snap.permissions?.feature_groups ?? []}
                 isTrialEligible={snap.isTrialEligible}
                 purchasingId={purchasingProductId}
                 requiredFeature={intent?.requiredFeature ?? null}
@@ -1445,13 +1489,12 @@ function formatResetTime(iso: string, period: QuotaEntry['period'], now: number 
 const QuotasPanel: React.FC<{
   quotas: QuotaEntry[]
   aiModels: ModelLookup
-  planLabel: string
-  /** Paid balance available to spend AFTER the free quota is drained. */
+  /** Paid balance available to spend AFTER the included quota is drained. */
   paidCredits: number
   canUpgrade: boolean
   onUpgrade: () => void
   onTopUp: () => void
-}> = ({ quotas, aiModels, planLabel, paidCredits, canUpgrade, onUpgrade, onTopUp }) => {
+}> = ({ quotas, aiModels, paidCredits, canUpgrade, onUpgrade, onTopUp }) => {
   const [expanded, setExpanded] = React.useState(false)
 
   if (!quotas || quotas.length === 0) return null
@@ -1486,12 +1529,12 @@ const QuotasPanel: React.FC<{
   return (
     <section
       className={`pm-quotas ${expanded ? 'pm-quotas--expanded' : 'pm-quotas--collapsed'}`}
-      aria-label="Free AI usage included with your plan"
+      aria-label="Included AI usage with your plan"
     >
       <div className="pm-quotas__head">
         <div>
-          <div className="pm-quotas__eyebrow">Free with {planLabel}</div>
-          <h3 className="pm-quotas__title">Free AI usage included</h3>
+          <div className="pm-quotas__eyebrow">Included in your plan</div>
+          <h3 className="pm-quotas__title">Included AI usage</h3>
         </div>
         <div className="pm-quotas__head-right">
           <div className="pm-quotas__hint">
@@ -1543,15 +1586,15 @@ const QuotasPanel: React.FC<{
               <header className="pm-quota__head">
                 <div className="pm-quota__label">
                   <span className="pm-quota__name" data-id={`pm-quota-${slugId}-name`}>{label}</span>
-                  <span className="pm-quota__period">{periodWord} free</span>
+                  <span className="pm-quota__period">{periodWord} included</span>
                 </div>
                 {unlimited ? (
-                  <span className="pm-quota__badge pm-quota__badge--unlimited" title="Unlimited free usage">∞ Unlimited</span>
+                  <span className="pm-quota__badge pm-quota__badge--unlimited" title="Unlimited included usage">∞ Unlimited</span>
                 ) : (
                   <div className="pm-quota__counts">
                     <span className="pm-quota__used" data-id={`pm-quota-${slugId}-used`}>{q.used.toLocaleString()}</span>
                     <span className="pm-quota__sep">/</span>
-                    <span className="pm-quota__cap" data-id={`pm-quota-${slugId}-cap`}>{q.amount.toLocaleString()} free</span>
+                    <span className="pm-quota__cap" data-id={`pm-quota-${slugId}-cap`}>{q.amount.toLocaleString()} included</span>
                   </div>
                 )}
               </header>
@@ -1566,8 +1609,8 @@ const QuotasPanel: React.FC<{
                 <span className="pm-quota__reset">
                   {exhausted
                     ? (hasPaid
-                      ? <>Free quota used — now drawing paid credits</>
-                      : <>Free quota used — {reset.toLowerCase()}</>)
+                      ? <>Included quota used — now drawing paid credits</>
+                      : <>Included quota used — {reset.toLowerCase()}</>)
                     : reset}
                 </span>
                 {exhausted && !hasPaid && (
@@ -1619,7 +1662,7 @@ const UpgradePromoBanner: React.FC<{
     : `Get more from Remix AI — upgrade from ${planCtx.planName}`
   const sub = isFree
     ? 'Higher daily caps, full model lineup, and paid credits that never expire.'
-    : 'Bigger free quotas across every model, plus priority access on new releases.'
+    : 'Bigger included quotas across every model, plus priority access on new releases.'
 
   return (
     <section className="pm-promo" aria-label="Upgrade your plan">
@@ -1652,7 +1695,8 @@ const Hero: React.FC<{
   /** Omit to hide the Top up CTA — used when `ui:show-top-ups` is off. */
   onTopUp?: () => void
 }> = ({ status, refreshDate, planCtx, heroCompact, onTopUp }) => {
-  const { remaining, total, state } = status
+  const { paidRemaining, total, state, includedRemaining, includedTotal, hasUnlimitedIncluded } = status
+  const showIncluded = hasUnlimitedIncluded || includedTotal > 0
 
   // Credits don't expire and top-ups stack, so a "% of cycle" gauge would
   // misrepresent the model. We only surface a forward-looking line: when
@@ -1685,10 +1729,27 @@ const Hero: React.FC<{
   return (
     <section className={`pm-hero pm-hero--${state} ${heroCompact ? 'pm-hero--compact' : ''}`}>
       <div className="pm-hero__left">
-        <div className="pm-hero__eyebrow">Credit balance</div>
-        <div className="pm-hero__amount">
-          <span className="pm-hero__num">{remaining.toLocaleString()}</span>
-          <span className="pm-hero__unit">credits</span>
+        <div className="pm-hero__eyebrow">Paid credit balance</div>
+        <div className="pm-hero__balance-row">
+          <div className="pm-hero__amount">
+            <span className="pm-hero__num">{paidRemaining.toLocaleString()}</span>
+            <span className="pm-hero__unit">paid credits</span>
+          </div>
+          {showIncluded && (
+            <div className="pm-hero__included" aria-label="Included AI credits remaining">
+              <span className="pm-hero__included-kicker">Included AI</span>
+              {hasUnlimitedIncluded ? (
+                <span className="pm-hero__included-value">Unlimited</span>
+              ) : (
+                <span className="pm-hero__included-value">
+                  {includedRemaining.toLocaleString()}
+                  <span>/</span>
+                  {includedTotal.toLocaleString()}
+                </span>
+              )}
+              <span className="pm-hero__included-label">credits</span>
+            </div>
+          )}
         </div>
         <div className="pm-hero__meta">
           {renderRenewal()}
@@ -1882,9 +1943,29 @@ function computeYearlySavings(p: any): { percent: number; monthsFree: number } |
   return { percent: pct, monthsFree }
 }
 
+function normalizePlanKey(value: unknown): string {
+  return String(value ?? '').trim().toLowerCase()
+}
+
+function findAccessGroupForPlan(plan: any, groups: FeatureGroup[]): FeatureGroup | null {
+  const featureGroupName = normalizePlanKey(plan.featureGroupName)
+  if (!featureGroupName) return null
+  const matches = groups.filter(group => normalizePlanKey(group.name) === featureGroupName)
+  if (matches.length === 0) return null
+  return [...matches].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0))[0]
+}
+
+function formatFeatureGroupSource(sourceType: string | null | undefined): string {
+  if (sourceType === 'subscription') return 'subscription'
+  if (sourceType === 'admin_grant') return 'admin grant'
+  if (!sourceType) return 'access grant'
+  return sourceType.replace(/_/g, ' ')
+}
+
 const PlanCard: React.FC<{
   plan: any
-  isCurrent: boolean
+  isSubscriptionCurrent: boolean
+  accessGroup: FeatureGroup | null
   isRecommended: boolean
   isPurchasing: boolean
   anyPurchasing: boolean
@@ -1892,7 +1973,7 @@ const PlanCard: React.FC<{
   cancelledNotice: { expiresOn: string | null } | null
   onSubscribe: (planId: string, priceId?: number) => void
   onCancel: () => void
-}> = ({ plan, isCurrent, isRecommended, isPurchasing, anyPurchasing, isTrialEligible, cancelledNotice, onSubscribe, onCancel }) => {
+}> = ({ plan, isSubscriptionCurrent, accessGroup, isRecommended, isPurchasing, anyPurchasing, isTrialEligible, cancelledNotice, onSubscribe, onCancel }) => {
   const pricesArr: any[] = Array.isArray(plan.prices) ? plan.prices : []
   const activePrices = pricesArr.filter((pr: any) => pr.is_active !== false)
   const hasMonthly = activePrices.some((pr: any) => pr.billing_interval === 'month')
@@ -1925,19 +2006,31 @@ const PlanCard: React.FC<{
     ? 'forever'
     : selectedInterval === 'year' ? 'per year' : 'per month'
   const isFree = selectedPriceCents === 0
+  const isAccessActive = accessGroup !== null
+  const isSubscriptionAccess = isAccessActive && accessGroup.source_type === 'subscription'
+  const showUnifiedCurrent = isSubscriptionCurrent && isSubscriptionAccess
+  const isPlanActive = isSubscriptionCurrent || isAccessActive
   const trialDays = Number(plan.trialPeriodDays) || 0
-  const showTrial = trialDays > 0 && isTrialEligible && !isCurrent && !isFree
+  const showTrial = trialDays > 0 && isTrialEligible && !isPlanActive && !isFree
   const trialCredits = Number(plan.trialCredits) || 0
-  const disabled = isCurrent || isFree || anyPurchasing
+  const disabled = isPlanActive || isFree || anyPurchasing
   const accent = pickAccent(plan.id)
 
   return (
     <article
-      className={`pm-plan ${isCurrent ? 'is-current' : ''} ${isRecommended ? 'is-recommended' : ''} ${isPurchasing ? 'is-purchasing' : ''}`}
+      className={`pm-plan ${isPlanActive ? 'is-current' : ''} ${isSubscriptionCurrent ? 'is-subscription-current' : ''} ${isAccessActive ? 'is-access-current' : ''} ${isRecommended ? 'is-recommended' : ''} ${isPurchasing ? 'is-purchasing' : ''}`}
       style={{ '--pm-accent': accent } as React.CSSProperties}
     >
-      {isRecommended && !isCurrent && <div className="pm-plan__ribbon">Recommended</div>}
-      {isCurrent && <div className="pm-plan__current">Current</div>}
+      <div className="pm-plan__badges">
+        {isRecommended && !isPlanActive && <div className="pm-plan__ribbon">Recommended</div>}
+        {showUnifiedCurrent && <div className="pm-plan__current">Current</div>}
+        {!showUnifiedCurrent && isSubscriptionCurrent && <div className="pm-plan__current pm-plan__current--subscription">Subscription</div>}
+        {!showUnifiedCurrent && isAccessActive && (
+          <div className="pm-plan__current pm-plan__current--access" title={`Access from ${formatFeatureGroupSource(accessGroup.source_type)}`}>
+            Access
+          </div>
+        )}
+      </div>
       {showTrial && (
         <div className="pm-plan__trial-badge" title={trialCredits ? `${trialCredits} credits included` : undefined}>
           <i className="fas fa-gift"></i>
@@ -1999,16 +2092,17 @@ const PlanCard: React.FC<{
         disabled={disabled}
         onClick={() => { if (!disabled) onSubscribe(plan.id, selectedPriceId) }}
       >
-        {isCurrent ? 'Active'
+        {isSubscriptionCurrent ? 'Active'
           : isPurchasing ? <><i className="fas fa-spinner fa-spin"></i> Opening checkout…</>
-            : isFree ? 'Always free'
-              : showTrial
-                ? <><i className="fas fa-flask"></i> Start {trialDays}-day free trial</>
-                : `Switch to ${plan.name}`}
+            : isAccessActive ? 'Access active'
+              : isFree ? 'Always free'
+                : showTrial
+                  ? <><i className="fas fa-flask"></i> Start {trialDays}-day free trial</>
+                  : `Switch to ${plan.name}`}
       </button>
       {/* Cancel affordance — only on the active *paid* plan. Free /
           beta have no subscription row to cancel. */}
-      {isCurrent && !isFree && (
+      {isSubscriptionCurrent && !isFree && (
         <>
           {cancelledNotice && (
             <div className="pm-plan__cancel-notice" role="status">
@@ -2037,10 +2131,8 @@ const PlanCard: React.FC<{
 const PlansSection: React.FC<{
   plans: any[]
   currentPlanId: string | null
-  /** Feature group names the user already has (from permissions). Used to detect
-   * "current" when the subscription record is absent but a feature group was
-   * granted directly (e.g. after purchasing via /products/available). */
-  userFeatureGroupNames: string[]
+  /** Feature groups currently granting access. Permissions and quotas follow these, not necessarily billing. */
+  userFeatureGroups: FeatureGroup[]
   /** True when the user has never used a trial — enables "Start free trial" CTAs. */
   isTrialEligible: boolean
   purchasingId: string | null
@@ -2051,7 +2143,7 @@ const PlansSection: React.FC<{
   onCancel: () => void
   /** When the active paid sub is set to cancel, show "will not renew" copy. */
   cancelledNotice: { expiresOn: string | null } | null
-}> = ({ plans, currentPlanId, userFeatureGroupNames, isTrialEligible, purchasingId, requiredFeature, onSubscribe, onCancel, cancelledNotice }) => {
+}> = ({ plans, currentPlanId, userFeatureGroups, isTrialEligible, purchasingId, requiredFeature, onSubscribe, onCancel, cancelledNotice }) => {
   if (plans.length === 0) {
     return (
       <div className="pm-empty">
@@ -2069,6 +2161,14 @@ const PlansSection: React.FC<{
     ? popularPlan.id
     : (sorted.length >= 3 ? sorted[1].id : null)
   const anyPurchasing = purchasingId !== null
+  const currentPlan = sorted.find(plan => plan.id === currentPlanId) ?? null
+  const accessMatches = sorted
+    .map(plan => ({ plan, group: findAccessGroupForPlan(plan, userFeatureGroups) }))
+    .filter((entry): entry is { plan: any; group: FeatureGroup } => entry.group !== null)
+  const primaryAccess = [...accessMatches].sort((a, b) => (b.group.priority ?? 0) - (a.group.priority ?? 0))[0] ?? null
+  const accessDiffersFromSubscription = !!primaryAccess && (
+    !currentPlan || primaryAccess.plan.id !== currentPlan.id || primaryAccess.group.source_type !== 'subscription'
+  )
 
   return (
     <div className="pm-plans" data-id="pm-plans-view">
@@ -2081,16 +2181,26 @@ const PlansSection: React.FC<{
           </span>
         </div>
       )}
+      {accessDiffersFromSubscription && (
+        <div className="pm-plans__access-note" role="status">
+          <i className="fas fa-key" aria-hidden></i>
+          <span>
+            Billing subscription: <strong>{currentPlan?.name ?? 'None'}</strong>. Active access: <strong>{primaryAccess.plan.name}</strong>
+            {' '}via {formatFeatureGroupSource(primaryAccess.group.source_type)}. Permissions, quotas, and included AI usage follow active access.
+          </span>
+        </div>
+      )}
       {sorted.map(plan => {
-        const isCurrent = plan.id === currentPlanId ||
-          (plan.featureGroupName != null && userFeatureGroupNames.includes(plan.featureGroupName))
+        const isSubscriptionCurrent = plan.id === currentPlanId
+        const accessGroup = findAccessGroupForPlan(plan, userFeatureGroups)
         const isRecommended = plan.id === recommendedId
         const isPurchasing = purchasingId === plan.id
         return (
           <PlanCard
             key={plan.id}
             plan={plan}
-            isCurrent={isCurrent}
+            isSubscriptionCurrent={isSubscriptionCurrent}
+            accessGroup={accessGroup}
             isRecommended={isRecommended}
             isPurchasing={isPurchasing}
             anyPurchasing={anyPurchasing}
@@ -2355,7 +2465,7 @@ const UsageSection: React.FC<{ plugin: PlanManagerPlugin }> = ({ plugin }) => {
         </div>
         <div className="pm-usage__total">
           <div className="pm-usage__total-num">{formatCreditValue(totals.credits)}</div>
-          <div className="pm-usage__total-lbl">credits billed</div>
+          <div className="pm-usage__total-lbl">credits used</div>
         </div>
       </div>
 
@@ -2422,7 +2532,7 @@ const ALERT_COPY: Record<Exclude<CreditState, 'healthy' | 'unknown'>, {
   empty: {
     eyebrow: 'Out of credits',
     title: () => 'You\'ve used all your credits',
-    body: (r) => `AI features are paused until you top up, upgrade your plan${r ? `, or your free allowance refills on ${r}` : ''}.`,
+    body: (r) => `AI features are paused until you top up, upgrade your plan${r ? `, or your included allowance refills on ${r}` : ''}.`,
     icon: 'fas fa-bolt'
   }
 }
@@ -2436,6 +2546,7 @@ const CreditAlert: React.FC<{
 }> = ({ status, refreshDate, canUpgrade, onTopUp, onUpgrade }) => {
   if (status.state === 'healthy' || status.state === 'unknown') return null
   const copy = ALERT_COPY[status.state]
+  const remaining = status.availableRemaining
 
   return (
     <section className={`pm-alert pm-alert--${status.state}`}>
@@ -2445,7 +2556,7 @@ const CreditAlert: React.FC<{
       </div>
       <div className="pm-alert__body">
         <div className="pm-alert__eyebrow">{copy.eyebrow}</div>
-        <div className="pm-alert__title">{copy.title(status.remaining)}</div>
+        <div className="pm-alert__title">{copy.title(remaining)}</div>
         <p className="pm-alert__desc">{copy.body(refreshDate)}</p>
       </div>
       <div className="pm-alert__actions">
@@ -2934,11 +3045,11 @@ const EmailVerificationScreen: React.FC<{
             </h2>
             <p className="pm-signin__lede">
               {isAddMode
-                ? 'You signed in with a wallet, so we don\'t have an email on file. We need a verified address before unlocking AI features — it\'s how we keep free credits out of the hands of throwaway accounts and how you\'ll recover your plan if you ever lose your wallet.'
+                ? 'You signed in with a wallet, so we don\'t have an email on file. We need a verified address before unlocking AI features — it\'s how we keep included credits out of the hands of throwaway accounts and how you\'ll recover your plan if you ever lose your wallet.'
                 : (<>
                   We\'ll email a 6-digit code to{' '}
                   <strong className="pm-verify__email">{targetEmailMasked || 'your address on file'}</strong>.
-                  This is a one-time check to keep free credits out of throwaway accounts.
+                  This is a one-time check to keep included credits out of throwaway accounts.
                 </>)}
             </p>
 
@@ -3100,7 +3211,7 @@ const PlanManagerError: React.FC<{ message?: string | null; onRetry: () => void 
 const CHECKOUT_COPY: Record<CheckoutResultKind, {
   eyebrow: string
   icon: string
-  title: (intent: string, itemLabel?: string) => string
+  title: (intent: string, itemLabel?: string, meta?: Record<string, string>) => string
   body: (intent: string, itemLabel?: string, meta?: Record<string, string>) => string
 }> = {
   processing: {
@@ -3144,15 +3255,26 @@ const CHECKOUT_COPY: Record<CheckoutResultKind, {
   error: {
     eyebrow: 'Payment failed',
     icon: 'fas fa-circle-exclamation',
-    title: (intent) => intent === 'cancel'
-      ? 'We couldn’t cancel your subscription'
-      : 'We couldn’t complete your payment',
-    body: (intent) =>
-      intent === 'topup'
-        ? 'Your top-up didn\'t go through. No credits were added and no card was charged.'
-        : intent === 'cancel'
-          ? 'Your cancellation request didn’t go through. Your subscription is unchanged. Please try again or contact support if the problem persists.'
-          : 'Your subscription change didn\'t go through. Your current plan is unchanged and no card was charged.'
+    title: (intent, item, meta) => {
+      if (meta?.flow === 'plan-change-preview') {
+        return meta?.errorCode === 'downgrade_not_supported'
+          ? `Can't switch to ${item || 'that plan'} mid-cycle`
+          : `Couldn't preview ${item || 'that plan'}`
+      }
+      return intent === 'cancel'
+        ? 'We couldn’t cancel your subscription'
+        : 'We couldn’t complete your payment'
+    },
+    body: (intent, _item, meta) => {
+      if (meta?.flow === 'plan-change-preview') {
+        return meta?.errorCode === 'downgrade_not_supported'
+          ? 'Your current plan is unchanged. Cancel at period end, then choose the lower plan after this billing period expires.'
+          : 'Your current plan is unchanged. Please try again in a moment.'
+      }
+      if (intent === 'topup') return 'Your top-up didn\'t go through. No credits were added and no card was charged.'
+      if (intent === 'cancel') return 'Your cancellation request didn’t go through. Your subscription is unchanged. Please try again or contact support if the problem persists.'
+      return 'Your subscription change didn\'t go through. Your current plan is unchanged and no card was charged.'
+    }
   }
 }
 
@@ -3164,14 +3286,17 @@ const CheckoutResultScreen: React.FC<{
 }> = ({ result, onDismiss, onViewPlans, onViewTopUps }) => {
   const copy = CHECKOUT_COPY[result.kind]
   const isCancel = result.intent === 'cancel'
-  const tryAgain = isCancel ? onViewPlans : (result.intent === 'topup' ? onViewTopUps : onViewPlans)
-  const tryAgainLabel = isCancel ? 'Back to plans' : (result.intent === 'topup' ? 'Choose a top-up' : 'Back to plans')
+  const isUnsupportedDowngrade = result.kind === 'error' && result.meta?.errorCode === 'downgrade_not_supported'
+  const tryAgain = isCancel || isUnsupportedDowngrade ? onViewPlans : (result.intent === 'topup' ? onViewTopUps : onViewPlans)
+  const tryAgainLabel = isCancel || isUnsupportedDowngrade ? 'Back to plans' : (result.intent === 'topup' ? 'Choose a top-up' : 'Back to plans')
   const eyebrow = isCancel
     ? (result.kind === 'success' ? 'Cancellation confirmed'
       : result.kind === 'processing' ? 'Cancelling'
         : result.kind === 'error' ? 'Cancellation failed'
           : copy.eyebrow)
-    : copy.eyebrow
+    : result.kind === 'error' && result.meta?.flow === 'plan-change-preview'
+      ? 'Plan change unavailable'
+      : copy.eyebrow
 
   return (
     <section className={`pm-result pm-result--${result.kind}`}>
@@ -3182,7 +3307,7 @@ const CheckoutResultScreen: React.FC<{
       </div>
 
       <div className="pm-result__eyebrow">{eyebrow}</div>
-      <h2 className="pm-result__title">{copy.title(result.intent, result.itemLabel)}</h2>
+      <h2 className="pm-result__title">{copy.title(result.intent, result.itemLabel, result.meta)}</h2>
       <p className="pm-result__body">{copy.body(result.intent, result.itemLabel, result.meta)}</p>
 
       {result.kind === 'error' && result.errorMessage && (
@@ -3222,7 +3347,7 @@ const CheckoutResultScreen: React.FC<{
           <>
             {!isCancel && (
               <button className="pm-result__btn pm-result__btn--primary" onClick={tryAgain}>
-                <i className="fas fa-rotate-right"></i> Try again
+                <i className={isUnsupportedDowngrade ? 'fas fa-arrow-left' : 'fas fa-rotate-right'}></i> {isUnsupportedDowngrade ? tryAgainLabel : 'Try again'}
               </button>
             )}
             {isCancel && (
@@ -3230,14 +3355,20 @@ const CheckoutResultScreen: React.FC<{
                 <i className="fas fa-arrow-left"></i> Back to account
               </button>
             )}
-            <a
-              className="pm-result__btn pm-result__btn--ghost"
-              href="https://discord.gg/TWfKkZVwJW"
-              target="_blank"
-              rel="noreferrer"
-            >
-              <i className="fas fa-life-ring"></i> Contact support
-            </a>
+            {isUnsupportedDowngrade ? (
+              <button className="pm-result__btn pm-result__btn--ghost" onClick={onDismiss}>
+                Dismiss
+              </button>
+            ) : (
+              <a
+                className="pm-result__btn pm-result__btn--ghost"
+                href="https://discord.gg/TWfKkZVwJW"
+                target="_blank"
+                rel="noreferrer"
+              >
+                <i className="fas fa-life-ring"></i> Contact support
+              </a>
+            )}
           </>
         )}
 
@@ -3293,14 +3424,6 @@ function ConfirmModal({ dialog, onResolve }: {
           <div className="pm-modal__atmosphere-orb"></div>
           <div className="pm-modal__atmosphere-grain"></div>
         </div>
-        <button
-          type="button"
-          className="pm-modal__close"
-          aria-label="Dismiss"
-          onClick={() => onResolve(null)}
-        >
-          <i className="fas fa-times"></i>
-        </button>
         <div className="pm-modal__header">
           {dialog.icon && (
             <div className="pm-modal__icon" aria-hidden="true">
@@ -3311,6 +3434,14 @@ function ConfirmModal({ dialog, onResolve }: {
             {dialog.eyebrow && <div className="pm-modal__eyebrow">{dialog.eyebrow}</div>}
             <h3 className="pm-modal__title" id={`${dialog.id}-title`}>{dialog.title}</h3>
           </div>
+          <button
+            type="button"
+            className="pm-modal__close"
+            aria-label="Dismiss"
+            onClick={() => onResolve(null)}
+          >
+            <i className="fas fa-times"></i>
+          </button>
         </div>
         <div className="pm-modal__body">
           {dialog.message.split('\n').filter(Boolean).map((para, i) => (
@@ -3331,18 +3462,21 @@ function ConfirmModal({ dialog, onResolve }: {
             ))}
           </div>
         )}
-        <div className="pm-modal__actions">
-          {dialog.actions.map((action) => (
-            <button
-              key={action.value}
-              type="button"
-              className={`pm-modal__btn pm-modal__btn--${action.variant ?? 'primary'}`}
-              onClick={() => onResolve(action.value)}
-            >
-              {action.icon && <i className={action.icon}></i>}
-              <span>{action.label}</span>
-            </button>
-          ))}
+        <div className={`pm-modal__actions pm-modal__actions--count-${dialog.actions.length}`}>
+          {dialog.actions.map((action) => {
+            const actionSlug = action.value.replace(/[^a-zA-Z0-9_-]/g, '-').replace(/_/g, '-')
+            return (
+              <button
+                key={action.value}
+                type="button"
+                className={`pm-modal__btn pm-modal__btn--${action.variant ?? 'primary'} pm-modal__btn--action-${actionSlug}`}
+                onClick={() => onResolve(action.value)}
+              >
+                {action.icon && <i className={action.icon}></i>}
+                <span>{action.label}</span>
+              </button>
+            )
+          })}
         </div>
       </div>
     </div>
