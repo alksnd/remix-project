@@ -147,7 +147,7 @@ contract HelloWorld {
             <HomeTabTitle />
 
             {/* Start */}
-            <div className="ht-section ht-section-divider">
+            <div className="ht-section">
               <div className="ht-section-header">
                 <span className="ht-section-title"><FormattedMessage id="home.start" defaultMessage="Start" /></span>
               </div>
@@ -165,9 +165,9 @@ contract HelloWorld {
                   <span>Open a blank Playground workspace</span>
                 </span>
               </button>
-              <button className="ht-row" onClick={startLearnEth}>
-                <span className="ht-row-icon"><i className="fa-solid fa-book"></i></span>
-                <span className="ht-row-text">
+              <button className="ht-cta-secondary" onClick={startLearnEth}>
+                <span className="ht-cta-secondary-icon"><i className="fa-solid fa-book"></i></span>
+                <span className="ht-cta-secondary-text">
                   <strong><FormattedMessage id="home.startLearning" /></strong>
                   <small>Interactive Solidity tutorial</small>
                 </span>
@@ -175,7 +175,7 @@ contract HelloWorld {
             </div>
 
             {/* Open */}
-            <div className="ht-section ht-section-divider">
+            <div className="ht-section">
               <div className="ht-section-header">
                 <span className="ht-section-title"><FormattedMessage id="home.open" defaultMessage="Open" /></span>
               </div>
@@ -213,12 +213,12 @@ contract HelloWorld {
 
             {/* AI — gated */}
             {(hasSkillsPermission || hasAuditorPermission) && (
-              <div className="ht-section ht-section-divider">
+              <div className="ht-section">
                 <div className="ht-section-header">
                   <span className="ht-section-title">AI</span>
                 </div>
                 {hasSkillsPermission && (
-                  <button className="ht-row" data-id="landingPageLoadSkills" onClick={openSkillsSelection}>
+                  <button className="ht-row" style={{ border: '1px solid var(--bs-border-color)'  }} data-id="landingPageLoadSkills" onClick={openSkillsSelection}>
                     <span className="ht-row-icon" style={{ color: 'var(--custom-ai-color)' }}><i className="fa-solid fa-cube"></i></span>
                     <span className="ht-row-text">
                       <strong><FormattedMessage id="home.loadSkills" /></strong>
@@ -228,14 +228,14 @@ contract HelloWorld {
                 )}
                 {hasAuditorPermission && (
                   <>
-                    <button className="ht-row" data-id="landingPageLoadAudits" onClick={openAuditsSelection}>
+                    <button className="ht-row" style={{ border: '1px solid var(--bs-border-color)'  }} data-id="landingPageLoadAudits" onClick={openAuditsSelection}>
                       <span className="ht-row-icon" style={{ color: 'var(--custom-ai-color)' }}><i className="fa-solid fa-shield-halved"></i></span>
                       <span className="ht-row-text">
                         <strong><FormattedMessage id="home.loadAudits" /></strong>
                         <small>Security audit checklists</small>
                       </span>
                     </button>
-                    <button className="ht-row" data-id="landingPageGasOptimization" onClick={startGasOptimization}>
+                    <button className="ht-row" style={{ border: '1px solid var(--bs-border-color)' }} data-id="landingPageGasOptimization" onClick={startGasOptimization}>
                       <span className="ht-row-icon" style={{ color: 'var(--custom-ai-color)' }}><i className="fa-solid fa-gauge-high"></i></span>
                       <span className="ht-row-text">
                         <strong><FormattedMessage id="home.startGasOptimizationBtn" /></strong>
