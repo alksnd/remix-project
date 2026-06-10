@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react'
+import { useAuth } from '@remix-ui/app'
+import { CustomTooltip } from '@remix-ui/helper'
 import JSZip from 'jszip'
 import './remix-ui-skills-explorer-modal.css'
 import { getFileType, parseSkillNameFromContent, ensureDirectoryExists } from './helpers'
@@ -26,6 +28,10 @@ export interface RemixUiSkillsExplorerModalProps {
 }
 
 export function RemixUiSkillsExplorerModal(props: RemixUiSkillsExplorerModalProps) {
+  const { features } = useAuth()
+  const skillsPermissionLevel = features['ai:skills']?.permission || 'none'
+  const hasBasicSkills = skillsPermissionLevel === 'skills:basic' || skillsPermissionLevel === 'skills:advanced'
+  const hasAdvancedSkills = skillsPermissionLevel === 'skills:advanced'
   const { isOpen, onClose, plugin } = props
   const [skills, setSkills] = useState<SkillInfo[]>([])
   const [loading, setLoading] = useState<boolean>(false)
@@ -253,17 +259,66 @@ export function RemixUiSkillsExplorerModal(props: RemixUiSkillsExplorerModalProp
     }
   }, [isOpen])
 
-  const filteredSkills = skills.filter(skill =>
-    skill.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    skill.description.toLowerCase().includes(searchTerm.toLowerCase())
-  )
+  // Define basic skills that are always available to free users
+  const basicSkillNames = [
+    'hello-world',
+    'simple-storage', 
+    'basic-token',
+    'ownable',
+    'erc20-basics',
+    'events-basics'
+  ]
+
+  // Filter skills based on search term and permission level
+  const filteredSkills = skills.filter(skill => {
+    // First check search term match
+    const matchesSearch = skill.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
+                         skill.description.toLowerCase().includes(searchTerm.toLowerCase())
+    
+    // Then check permission level
+    if (!matchesSearch) return false
+    
+    // If user has advanced skills permission, show all skills
+    if (hasAdvancedSkills) return true
+    
+    // If user has basic skills permission, show only basic skills
+    if (hasBasicSkills) return isBasicSkill(skill.name)
+    
+    // If no skills permission, still show basic skills (free tier)
+    return isBasicSkill(skill.name)
+  })
+  
+  // Helper function to check if a skill is basic (free)
+  const isBasicSkill = (skillName: string) => {
+    return basicSkillNames.includes(skillName.toLowerCase())
+  }
 
   const toggleSkill = (id: string) => {
-    setSelectedSkills(prev => {
-      const next = new Set(prev)
-      next.has(id) ? next.delete(id) : next.add(id)
-      return next
-    })
+    // Find the skill to check if it's basic
+    const skill = skills.find(s => s.id === id)
+    if (!skill) return
+    
+    // Check if user can select this skill based on permission level
+    const isBasic = isBasicSkill(skill.name)
+    
+    // Advanced users can select all skills
+    if (hasAdvancedSkills) {
+      setSelectedSkills(prev => {
+        const next = new Set(prev)
+        next.has(id) ? next.delete(id) : next.add(id)
+        return next
+      })
+      return
+    }
+    
+    // Basic users and free tier can only select basic skills
+    if (isBasic) {
+      setSelectedSkills(prev => {
+        const next = new Set(prev)
+        next.has(id) ? next.delete(id) : next.add(id)
+        return next
+      })
+    }
   }
 
   const handleLoadSelected = () => {
@@ -380,13 +435,34 @@ export function RemixUiSkillsExplorerModal(props: RemixUiSkillsExplorerModalProp
               <i className="fa-solid fa-compass me-2"></i>
               Browse Skills
             </button>
-            <button
-              className={`skills-explorer-tab ${activeTab === 'upload' ? 'active' : ''}`}
-              onClick={() => setActiveTab('upload')}
-            >
-              <i className="fa-solid fa-upload me-2"></i>
-              Upload Skill
-            </button>
+            {!hasAdvancedSkills ? (
+              <CustomTooltip
+                placement="top"
+                tooltipText="Upgrade to a paid plan to enable the upload feature."
+                tooltipClasses="text-nowrap"
+                tooltipId="skills-upload-disabled-tooltip"
+              >
+                <span className="d-inline-block" style={{ cursor: 'not-allowed' }}>
+                  <button
+                    className={`skills-explorer-tab disabled`}
+                    onClick={(e) => e.preventDefault()}
+                    style={{ opacity: 0.5, pointerEvents: 'none' }}
+                    tabIndex={-1}
+                  >
+                    <i className="fa-solid fa-upload me-2"></i>
+                    Upload Skill
+                  </button>
+                </span>
+              </CustomTooltip>
+            ) : (
+              <button
+                className={`skills-explorer-tab ${activeTab === 'upload' ? 'active' : ''}`}
+                onClick={() => setActiveTab('upload')}
+              >
+                <i className="fa-solid fa-upload me-2"></i>
+                Upload Skill
+              </button>
+            )}
           </div>
         )}
 
@@ -419,6 +495,15 @@ export function RemixUiSkillsExplorerModal(props: RemixUiSkillsExplorerModalProp
                       <div className="category-description mb-4">
                         Select one or more Ethereum development skills to add to your workspace
                       </div>
+                      
+                      {!hasAdvancedSkills && (
+                        <div className="alert alert-info mb-3" role="alert">
+                          <i className="fa-solid fa-info-circle me-2"></i>
+                          {hasBasicSkills 
+                            ? "You have access to basic skills. Upgrade to a paid plan to access all premium skills."
+                            : "Basic skills (marked as \"Free\") are available to all users. Upgrade to a paid plan to access more skills."}
+                        </div>
+                      )}
 
                       {filteredSkills.length === 0 ? (
                         <div className="text-center py-5 text-muted">
@@ -429,20 +514,35 @@ export function RemixUiSkillsExplorerModal(props: RemixUiSkillsExplorerModalProp
                         <div className="d-flex flex-wrap gap-3">
                           {filteredSkills.map((skill) => {
                             const isSelected = selectedSkills.has(skill.id)
+                            const isBasic = isBasicSkill(skill.name)
+                            const isDisabled = !hasAdvancedSkills && !isBasic
+                            
                             return (
                               <div
                                 key={skill.id}
-                                className={`skill-card bg-light border p-3 ${isSelected ? 'border-primary' : ''}`}
-                                style={isSelected ? { boxShadow: '0 0 0 2px var(--bs-primary)' } : {}}
+                                className={`skill-card bg-light border p-3 ${isSelected ? 'border-primary' : ''} ${isDisabled ? 'disabled' : ''}`}
+                                style={{
+                                  ...(isSelected ? { boxShadow: '0 0 0 2px var(--bs-primary)' } : {}),
+                                  ...(isDisabled ? { opacity: 0.6, cursor: 'not-allowed' } : { cursor: 'pointer' })
+                                }}
                                 onClick={() => toggleSkill(skill.id)}
                                 data-id={`skill-card-${skill.id}`}
+                                title={isDisabled ? 'Upgrade to the advanced plan to select this skill' : ''}
                               >
                                 <div className="card-body">
                                   <div className="d-flex justify-content-between align-items-start mb-2">
                                     <h6 className="card-title text-dark mb-0">{skill.name}</h6>
-                                    {isSelected && (
-                                      <i className="fa-solid fa-circle-check text-primary ms-2 flex-shrink-0"></i>
-                                    )}
+                                    <div className="d-flex align-items-center">
+                                      {isBasic && !hasAdvancedSkills && (
+                                        <span className="badge bg-success me-2">Basic</span>
+                                      )}
+                                      {isSelected && (
+                                        <i className="fa-solid fa-circle-check text-primary flex-shrink-0"></i>
+                                      )}
+                                      {isDisabled && (
+                                        <i className="fa-solid fa-lock text-muted flex-shrink-0"></i>
+                                      )}
+                                    </div>
                                   </div>
                                   <p className="card-description text-muted mb-0">
                                     {skill.description || 'No description available'}
@@ -518,6 +618,17 @@ export function RemixUiSkillsExplorerModal(props: RemixUiSkillsExplorerModalProp
           {/* ===== UPLOAD TAB ===== */}
           {activeTab === 'upload' && (
             <>
+              {/* Check permissions first */}
+              {!hasAdvancedSkills ? (
+                <div className="d-flex flex-column align-items-center py-5">
+                  <i className="fa-solid fa-lock fa-3x mb-4 text-muted"></i>
+                  <h3 className="mb-3">Upload Feature Restricted</h3>
+                  <p className="text-muted text-center">
+                    Upgrade to a paid plan to enable the upload feature.
+                  </p>
+                </div>
+              ) : (
+                <>
               {/* Upload Step 1: Select file */}
               {uploadStep === 'select' && (
                 <div className="upload-skill-step">
@@ -640,6 +751,8 @@ export function RemixUiSkillsExplorerModal(props: RemixUiSkillsExplorerModalProp
                     </p>
                   </div>
                 </div>
+              )}
+                </>
               )}
             </>
           )}
